@@ -1,0 +1,270 @@
+Safe runtime recovery and `colab attach` for google-colab-cli 0.8.1 (Apache-2.0).
+Based on googlecolab/google-colab-cli pull request 399 (commit 73f7a92), modified:
+endpoints already live on the server are snapshotted before each request, so a
+runtime opened in the browser or by another agent is never adopted.
+
+diff --git a/src/colab_cli/client.py b/src/colab_cli/client.py
+index 9407970..912dcda 100644
+--- a/src/colab_cli/client.py
++++ b/src/colab_cli/client.py
+@@ -431,12 +431,60 @@ class Client:
+             url, method="POST", headers=headers, schema=BaseModel
+         )
+ 
++    def _reconcile_listed_assignment(
++        self,
++        variant: Optional[Variant],
++        accelerator: Optional[Accelerator],
++        shape: Optional[Shape],
++        known_endpoints: Optional[set[str]] = None,
++    ) -> Optional[Assignment]:
++        """Best-effort reconciliation via ``list_assignments()``.
++
++        When ``POST /tun/m/assign`` returns an uncertain error (e.g., 30s edge
++        proxy HTTP 503, ReadTimeout, or ConnectionError) while the backend
++        finishes provisioning the runtime, ``GET /tun/m/assign?nbh=...`` may
++        still return a pending ``GetAssignmentResponse`` instead of the live
++        ``Assignment``, causing the retry POST to fail with HTTP 412 and orphan
++        the newly allocated runtime.
++        """
++        if known_endpoints is None:
++            # No trustworthy baseline: a match could belong to someone else.
++            return None
++        try:
++            listed = self.list_assignments()
++        except Exception:
++            return None
++
++        target_variant = variant or Variant.DEFAULT
++        target_acc = accelerator or Accelerator.NONE
++        matches = [
++            a
++            for a in listed
++            if a.endpoint not in known_endpoints
++            and a.variant.name == target_variant.value
++            and a.accelerator == target_acc
++            and (shape is None or a.machine_shape == shape)
++        ]
++        if len(matches) == 1:
++            match = matches[0]
++            self.logger.warning(
++                "Reconciled newly allocated runtime '%s' via list_assignments()",
++                match.endpoint,
++            )
++            return Assignment(
++                endpoint=match.endpoint,
++                runtimeProxyInfo=match.runtime_proxy_info,
++            )
++        return None
++
+     def assign(
+         self,
+         notebook_hash: uuid.UUID,
+         variant: Optional[Variant] = None,
+         accelerator: Optional[Accelerator] = None,
+         shape: Optional[Shape] = None,
++        *,
++        known_endpoints: Optional[set[str]] = None,
+     ) -> Union[PostAssignmentResponse, Assignment]:
+         assignment = self._get_assignment(notebook_hash, variant, accelerator, shape)
+         if isinstance(assignment, Assignment):
+@@ -450,14 +498,28 @@ class Client:
+                     notebook_hash, assignment.token, variant, accelerator, shape
+                 )
+                 break
+-            except (ColabRequestError, requests.exceptions.ReadTimeout) as e:
++            except (
++                ColabRequestError,
++                requests.exceptions.ReadTimeout,
++                requests.exceptions.ConnectionError,
++            ) as e:
+                 status = (
+                     get_status_code(e) if isinstance(e, ColabRequestError) else None
+                 )
+                 if status == 412:
++                    if attempt > 0:
++                        reconciled = self._reconcile_listed_assignment(
++                            variant, accelerator, shape, known_endpoints
++                        )
++                        if reconciled is not None:
++                            return reconciled
+                     raise TooManyAssignmentsError(str(e))
+                 retryable = isinstance(
+-                    e, requests.exceptions.ReadTimeout
++                    e,
++                    (
++                        requests.exceptions.ReadTimeout,
++                        requests.exceptions.ConnectionError,
++                    ),
+                 ) or status in (502, 503, 504)
+                 if not retryable or attempt >= retries:
+                     raise
+@@ -472,6 +534,11 @@ class Client:
+                 )
+                 if isinstance(assignment, Assignment):
+                     return assignment
++                reconciled = self._reconcile_listed_assignment(
++                    variant, accelerator, shape, known_endpoints
++                )
++                if reconciled is not None:
++                    return reconciled
+ 
+         return res
+ 
+diff --git a/src/colab_cli/commands/session.py b/src/colab_cli/commands/session.py
+index 0d0ed98..0cf4762 100644
+--- a/src/colab_cli/commands/session.py
++++ b/src/colab_cli/commands/session.py
+@@ -116,6 +116,18 @@ def resolve_runtime_options(
+     return variant, accelerator, shape
+ 
+ 
++def _server_endpoints(client) -> Optional[set[str]]:
++    """Endpoints live on the server before we request ours, or None if unknown.
++
++    Local state is not enough: runtimes opened in the browser or by another
++    agent are absent from it and must never be mistaken for a new allocation.
++    """
++    try:
++        return {a.endpoint for a in client.list_assignments()}
++    except Exception:
++        return None
++
++
+ def assign_runtime(
+     client,
+     *,
+@@ -126,7 +138,11 @@ def assign_runtime(
+     """Allocate a runtime via ``client.assign`` with actionable error handling."""
+     try:
+         return client.assign(
+-            uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape
++            uuid.uuid4(),
++            variant=variant,
++            accelerator=accelerator,
++            shape=shape,
++            known_endpoints=_server_endpoints(client),
+         )
+     except TooManyAssignmentsError:
+         typer.echo(
+@@ -441,7 +457,120 @@ def stop(
+     typer.echo("[colab] Session terminated.")
+ 
+ 
++def attach(
++    endpoint: Annotated[
++        Optional[str],
++        typer.Argument(
++            help=(
++                "Server endpoint ID (from `colab sessions`) to attach. "
++                "Omit to auto-attach when exactly one untracked assignment exists."
++            )
++        ),
++    ] = None,
++    session: Annotated[
++        Optional[str],
++        typer.Option("-s", "--session", help="Local session name to assign"),
++    ] = None,
++):
++    """Attach an untracked server runtime into local state"""
++    from colab_cli.common import state
++
++    local_sessions, assignments = state.sync_sessions()
++    if not assignments:
++        typer.echo("[colab] No active sessions found on server.", err=True)
++        raise typer.Exit(code=1)
++
++    tracked_by_endpoint = {s.endpoint: name for name, s in local_sessions.items()}
++
++    if endpoint is not None:
++        match = next((a for a in assignments if a.endpoint == endpoint), None)
++        if match is None:
++            typer.echo(
++                f"[colab] Server endpoint '{endpoint}' not found. "
++                "Run `colab sessions` to list active assignments.",
++                err=True,
++            )
++            raise typer.Exit(code=1)
++        if match.endpoint in tracked_by_endpoint:
++            existing_name = tracked_by_endpoint[match.endpoint]
++            typer.echo(
++                f"[colab] Endpoint '{match.endpoint}' is already tracked as "
++                f"session '{existing_name}'."
++            )
++            return
++    else:
++        untracked = [a for a in assignments if a.endpoint not in tracked_by_endpoint]
++        if not untracked:
++            typer.echo(
++                "[colab] All active server assignments are already tracked locally. "
++                "Run `colab status` to view them."
++            )
++            return
++        if len(untracked) > 1:
++            typer.echo(
++                "[colab] Multiple untracked server assignments found; specify an "
++                "endpoint (`colab attach <endpoint> [-s NAME]`):",
++                err=True,
++            )
++            for a in untracked:
++                typer.echo(
++                    "  "
++                    + _format_session_line(
++                        name="?",
++                        endpoint=a.endpoint,
++                        accelerator=a.accelerator.value,
++                        variant=a.variant.name,
++                        machine_shape=a.machine_shape.name,
++                    ),
++                    err=True,
++                )
++            raise typer.Exit(code=2)
++        match = untracked[0]
++
++    name = session or uuid.uuid4().hex[:6]
++    if state.store.get(name) is not None:
++        typer.echo(
++            f"[colab] Session '{name}' already exists locally. "
++            "Choose a different name with -s/--session.",
++            err=True,
++        )
++        raise typer.Exit(code=1)
++
++    s = SessionState(
++        name=name,
++        token=match.runtime_proxy_info.token,
++        url=match.runtime_proxy_info.url,
++        endpoint=match.endpoint,
++        token_expires_at=match.runtime_proxy_info.expires_at(),
++        variant=match.variant.name,
++        accelerator=match.accelerator.value,
++        machine_shape=match.machine_shape.name,
++    )
++    state.store.add(s)
++    state.history.log_event(
++        name,
++        "session_attached",
++        {
++            "endpoint": match.endpoint,
++            "variant": s.variant,
++            "accelerator": s.accelerator,
++            "machine_shape": s.machine_shape,
++        },
++    )
++    typer.echo(f"[colab] Attached session '{name}' -> {match.endpoint}.")
++    typer.echo(
++        _format_session_line(
++            name=name,
++            endpoint=match.endpoint,
++            accelerator=s.accelerator,
++            variant=s.variant,
++            machine_shape=s.machine_shape,
++        )
++    )
++
++
+ def register(app: typer.Typer):
++    app.command()(attach)
+     app.command()(new)
+     app.command(name="start", hidden=True)(new)
+     app.command(name="sessions")(sessions_command)

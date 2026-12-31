@@ -1,8 +1,10 @@
-# Real credentials must never be committed. Only *.example files are tracked.
+# Personal settings must never be committed. Only *.example files are tracked.
 skills/*/auth/*
 !skills/*/auth/*.example
 
-# Packaged skills (the private package contains a refresh token)
+# Packages built by .github/scripts/package_skill.py. A private one holds your token.
+dist/
+*.skill
 *.zip
 
 __pycache__/

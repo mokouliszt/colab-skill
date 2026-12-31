@@ -1,0 +1,95 @@
+name: Release
+
+# Attaches colab-skill.skill, built from the released commit, to a release.
+#
+# - Pushing a change of the skill or its packager to main creates the next release:
+#   the highest vX.Y tag with Y raised by one. A push that brings its own v* tag uses
+#   that tag. Put [skip ci] in the commit message to push without a release.
+# - Running it from the Actions tab with a tag name (e.g. v1.0) builds that tag if it
+#   exists. Otherwise the tag is created, with its release, on the branch the run uses.
+# - Publishing a release by hand attaches the package to that release.
+#
+# The package never contains credentials; see .github/scripts/package_skill.py.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - skills/**
+      - .github/scripts/package_skill.py
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Tag to release, e.g. v1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+# One at a time, so that two quick pushes cannot claim the same version.
+concurrency:
+  group: release
+
+jobs:
+  skill:
+    runs-on: ubuntu-latest
+    env:
+      SKILL: colab-skill
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # tags and history, for the version and the change list
+
+      - name: Choose the tag
+        run: |
+          if [ -z "$TAG" ]; then
+            TAG="$(git tag --points-at HEAD --list 'v[0-9]*' --sort=-v:refname | head -n 1)"
+          fi
+          if [ -z "$TAG" ]; then
+            last="$(git tag --list | grep -E '^v[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+            last="${last:-v0.-1}"
+            TAG="${last%.*}.$(( ${last##*.} + 1 ))"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9][0-9A-Za-z._-]*$ ]]; then
+            echo "::error::The tag must look like v0.1 (got '$TAG')."
+            exit 1
+          fi
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+          # Keep this run's packager: an older tag may not have it.
+          cp .github/scripts/package_skill.py "$RUNNER_TEMP/"
+          if git rev-parse --quiet --verify "refs/tags/$TAG" >/dev/null; then
+            git checkout --quiet --detach "refs/tags/$TAG"
+            echo "Building the existing tag $TAG ($(git rev-parse --short HEAD))."
+          else
+            echo "$TAG will be created at $(git rev-parse --short HEAD)."
+          fi
+
+      - name: Build ${{ env.SKILL }}.skill
+        run: |
+          SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)" \
+            python3 "$RUNNER_TEMP/package_skill.py" "skills/$SKILL" --out "dist/$SKILL.skill"
+
+      - name: Publish
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "dist/$SKILL.skill" --clobber
+            exit 0
+          fi
+          previous="$(git describe --tags --abbrev=0 --match 'v[0-9]*' --exclude "$TAG" 2>/dev/null || true)"
+          {
+            echo "## Changes"
+            echo
+            git log --no-merges --reverse --format='- %s (%h)' ${previous:+"$previous.."}HEAD
+            if [ -n "$previous" ]; then
+              echo
+              echo "**Full Changelog**: $GITHUB_SERVER_URL/$GH_REPO/compare/$previous...$TAG"
+            fi
+          } > "$RUNNER_TEMP/notes.md"
+          gh release create "$TAG" "dist/$SKILL.skill" --target "$(git rev-parse HEAD)" \
+            --title "$TAG" --notes-file "$RUNNER_TEMP/notes.md"

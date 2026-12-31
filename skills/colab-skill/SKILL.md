@@ -1,6 +1,6 @@
 ---
-name: colab-skill
-description: Operate the user's Google Colab from hosted or headless AI sandboxes (Claude, ChatGPT and similar) using the official Colab CLI. Use whenever the user asks to do anything on Colab or on a cloud GPU/TPU through Colab: run Python scripts or notebooks, train or run models, install packages, upload or download files, check sessions or compute units, or stop runtimes. Authenticates with a credential bundled in the skill's auth/ folder, a credential file attached to the task, or the CLI's remote OAuth flow.
+name: "colab-skill"
+description: "Operate the user's Google Colab from hosted or headless AI sandboxes (Claude, ChatGPT and similar) using the official Colab CLI. Use whenever the user asks to do anything on Colab or on a cloud GPU/TPU through Colab: run Python scripts or notebooks, train or run models, install packages, upload or download files, check sessions or compute units, or stop runtimes. Authenticates with a credential bundled in the skill's auth/ folder, a credential file attached to the task, or the CLI's remote OAuth flow."
 ---
 
 # Colab Skill
@@ -31,10 +31,22 @@ Google's OAuth Device Authorization flow is not a compatible fallback for Colab 
 
 When collecting the one-time code, use a structured user-input tool only if it allows a free-form answer with **only “中止” as a preset choice**. If the tool requires additional preset answers, use a plain free-form prompt instead. Never offer the authorization code as a preset option.
 
+### Google Cloud project for the Colab API
+
+`scripts/new_session.py` requests machines through the official Colab API, which waits for a machine and names the reason when there is none. The API needs the ID of a Google Cloud project that belongs to the user and has the Colab API enabled. The ID is not a secret. The script looks for it in `--project`, then `$COLAB_PROJECT_ID`, then `auth/project.json` in this skill (format: `auth/project.json.example`).
+
+Without an ID the skill still works, through `colab new`. When that fails for a GPU, offer the setup once:
+
+1. Create a project at https://console.cloud.google.com/projectcreate with the Google account used for Colab, or pick an existing one.
+2. With that project selected, enable the API at https://console.cloud.google.com/apis/library/colaboratory.googleapis.com. Skip the "create credentials" page that may follow.
+3. Give the project ID (not the display name) in the chat. Pass it with `--project`, and tell the user how to keep it: add `auth/project.json` to their own copy of the skill.
+
+Use only an ID that the user gave for this purpose. Never create a project, enable an API or link billing for them.
+
 ### Credential handling rules
 
 - Never print, `cat`, summarize, or quote any credential file, including the bundled one, or echo the authorization code back. Refer to credentials only by path and format.
-- Never copy `auth/` contents or `~/.config/colab-cli/` into deliverables, logs, notebooks, or Colab sessions.
+- Never copy a token from `auth/` or `~/.config/colab-cli/` into deliverables, logs, notebooks, or Colab sessions.
 - **Export for bundling only on explicit request.** If the user asks to obtain their credential so they can bundle it into the skill (typical after the remote OAuth flow on mobile), run `python3 scripts/prepare_auth.py --export-to <user-download-dir>` (for example `/mnt/user-data/outputs` on Claude or `/mnt/data` on ChatGPT), deliver that file, and remind the user it contains a refresh token that stays usable until revoked.
 - If the user wants to share this skill with other people, warn that a package with a bundled credential gives them access to the user's Google account for Colab; they should share a package without the credential.
 
@@ -44,7 +56,7 @@ Handle any Colab request the user makes (run code, train or infer on a GPU, proc
 
 ### Setup
 
-1. Run `bash scripts/install_cli.sh` (then `export PATH="$HOME/.local/bin:$PATH"`). It installs `google-colab-cli` if missing and repairs a known upstream packaging bug: CLI 0.7.2 pins `jupyter-kernel-client==0.8`, which makes every `run`/`exec` fail with `AttributeError: ... 'JupyterSubprotocol'`. The script is idempotent; rerun it if that error appears.
+1. Run `bash scripts/install_cli.sh` (then `export PATH="$HOME/.local/bin:$PATH"`). It installs `google-colab-cli` if missing and repairs a known upstream packaging bug: CLI 0.7.2 pins `jupyter-kernel-client==0.8`, which makes every `run`/`exec` fail with `AttributeError: ... 'JupyterSubprotocol'`. The script also applies `patches/attach-and-recover.patch`, which adds `colab attach` and recovers a runtime that finishes provisioning after its request failed. It skips the patch and says so when the CLI already has `attach` or its code has changed. The script is idempotent; rerun it if that error appears or after a CLI upgrade.
 2. Always pass `--auth=oauth2` (or `--auth=adc`) **before** the subcommand. The CLI's default provider has changed between releases.
 3. Run `colab --auth=oauth2 sessions` first: it verifies authentication and shows sessions left running from earlier tasks. Reuse a matching session instead of allocating another one.
 
@@ -53,15 +65,17 @@ Handle any Colab request the user makes (run code, train or infer on a GPU, proc
 | User intent | Command (prefix every one with `colab --auth=oauth2`) |
 |---|---|
 | Run one script and release the VM | `run [--gpu T4] script.py [args...]` (script stdout on stdout, CLI chatter on stderr, exit code propagated) |
-| Start a working session | `new -s <name> [--gpu T4\|L4\|G4\|A100\|H100 \| --tpu v5e1\|v6e1] [--high-mem]` |
+| Start a working session | `python3 scripts/new_session.py <name> [--gpu T4\|L4\|G4\|A100\|H100 \| --tpu v5e1\|v6e1] [--high-mem]` (not a `colab` subcommand; allow 300 s). It registers the session with the CLI, or runs `new` when no project ID is set |
+| Start one with the CLI alone | `new -s <name> [--gpu T4\|L4\|G4\|A100\|H100 \| --tpu v5e1\|v6e1] [--high-mem]` |
 | Run code in a session | `exec -s <name> -f script.py` or pipe code on stdin; add `--timeout <sec>` for anything longer than 30 s (the default); `--env KEY=VALUE` for variables; `--output-image path.png` for plots |
 | Run a notebook | `exec -s <name> -f nb.ipynb` → results in `nb_output.ipynb` next to the input |
-| Shell commands on the VM | `echo "cmd" \| console -s <name>` (output contains terminal control bytes; filter with `grep -a`) or `exec` with `subprocess` |
+| Shell commands on the VM | `exec` with `subprocess.run(..., shell=True)` (the `console` subcommand no longer exists in current releases) |
 | Install packages | `install -s <name> pkg1 pkg2` or `install -s <name> -r requirements.txt` |
 | Move files | `upload -s <name> local /content/remote`, `download -s <name> /content/remote local`, `ls -s <name> [path]`, `rm -s <name> path` |
 | Inspect | `sessions`, `status -s <name>`, `usage`, `log -s <name> [-n 20]` |
 | Save history | `log -s <name> -o history.ipynb` (`.md`, `.txt`, `.jsonl` by suffix) |
 | Open in the browser | `url -s <name>` and give the URL to the user |
+| Use a runtime opened in the browser or by another client | `attach [<endpoint>] -s <name>`, with the endpoint from `sessions`. Attach only when the user agrees to share that runtime |
 | Recover | `restart-kernel -s <name>` for a wedged kernel; on "session not found" check `sessions` and create a new one |
 | Release | `stop -s <name>` |
 
@@ -69,9 +83,33 @@ Key behavior:
 
 - A session is a live Jupyter kernel on a billed VM. Variables and imports persist across `exec` calls in the same session until `stop` or `restart-kernel`, so build state incrementally.
 - The working directory on the VM is `/content`; use absolute `/content/...` paths.
-- Always name sessions with `-s`. Accelerator availability depends on the account; if `new` fails with an accelerator, report it and fall back to `--gpu T4` or CPU. An unrecognized `--gpu` value silently falls back to A100, so pass only the listed values.
+- Always name sessions with `-s`. Accelerator availability depends on the account: `python3 scripts/new_session.py --list` shows what it may use when a project ID is set. If a machine is not available, report it and fall back to `--gpu T4` or CPU. Pass only the listed `--gpu` values: older CLI releases silently fell back to A100 on an unknown one. If allocation fails, follow "When GPU allocation fails" below.
 - Ask before allocating `A100`, `H100` or a TPU unless the user named it, and mention that it consumes compute units faster.
-- Never run `repl`, `console`, `auth` or `drivemount` interactively; they wait for a TTY. `repl`/`console` are fine with piped stdin. `auth` and `drivemount` need a human, so for Google Drive or GCS data prefer uploading files, or ask the user to use the browser session from `url`.
+- Never run `repl`, `auth` or `drivemount` interactively; they wait for a TTY. `repl` is fine with piped stdin.
+- For jobs longer than a few minutes, start them with `nohup ... > /content/job.log 2>&1 &` through `exec`, then poll the log with short `exec` calls. A sandbox-side timeout then does not kill the job.
+- The kernel exports `MPLBACKEND=module://matplotlib_inline.backend_inline`. Set `MPLBACKEND=agg` for scripts that run in their own virtual environment, or importing matplotlib fails there.
+- `auth` and `drivemount` need a human, so for Google Drive or GCS data prefer uploading files, or ask the user to use the browser session from `url`.
+
+### When GPU allocation fails
+
+Authentication is fine if `sessions` and `usage` work, so do not redo the login.
+
+`new_session.py` reports the reason itself. Exit code 3 (`NO_RUNTIMES` or `DEADLINE_EXCEEDED`) means that Colab had no such machine to give: do not try the same one again through `colab new`. Exit code 4 means that the project ID is wrong or the Colab API is off in it: show the user the printed link. The script removes its own machine after a failure, so nothing is left running.
+
+For `colab new` and `run`, read the status of the last `POST /tun/m/assign` in `~/.config/colab-cli/colab.log` (never print the whole log) and act on it:
+
+| Result | Meaning | Action |
+|---|---|---|
+| 412 | The account's concurrent session limit is reached. A runtime opened in the browser or by another agent counts too. | Run `sessions`. Ask the user before stopping any session this task did not create. |
+| 503 with an HTML body | A server-side failure. The CLI cannot tell a capacity shortage from a fault, and the browser may still get a GPU at the same moment. It can clear without any change on this side. | Check that a CPU session works, then follow the retry limit below. If it persists, ask the user to try the same GPU once in the browser and report the result. |
+| 503 with `"outcome":5` in the body | The account is denied runtimes. Users report this after repeated automated retries. | Stop all allocation requests at once and tell the user. Do not switch accelerators or accounts. |
+| Timeout | Provisioning took longer than the client waited. | Run `sessions` first, because the VM may exist and be billed. Then retry with `COLAB_CLI_REQUEST_TIMEOUT=300`. |
+
+- **Retry limit.** Make at most three attempts per task, counting both `new_session.py` and `new`, at least five minutes apart. Set `COLAB_CLI_ASSIGN_RETRIES=1` for `new`, which otherwise sends up to four requests each time. After the third failure, stop and let the user decide. Never put either one in a loop or a background job.
+- The CLI recovers a late runtime only if it was absent from the server just before the request. If a runtime of the same type is started elsewhere during those seconds, it can still be mistaken for this one. After the message "Reconciled newly allocated runtime", check that `/content` holds no one else's files before using or stopping it.
+- `sessions` shows `[?]` for a runtime with no local record. It may belong to the user or to another agent. Treat it as this task's own only if the log shows that one of its own requests returned 200 or timed out just before it appeared.
+- After interrupting a `new` command, always run `sessions` to catch a runtime that was allocated anyway.
+- T4 has no native bfloat16. Large models that produce NaN in float16 can run in bfloat16 there, but slowly.
 
 ### Finishing
 
@@ -88,6 +126,7 @@ Key behavior:
 
 ## Official References
 
+- Colab API: https://colaboratory.googleapis.com/$discovery/rest?version=v1beta
 - Google Colab CLI and its `colab-operator` skill: https://github.com/googlecolab/google-colab-cli
 - Google Colab CLI authentication design: https://github.com/googlecolab/google-colab-cli/blob/main/docs/04_automation_and_utility.md
 - Google OAuth for limited-input devices and its allowed scopes: https://developers.google.com/identity/protocols/oauth2/limited-input-device
